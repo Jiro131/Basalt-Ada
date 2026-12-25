@@ -31,13 +31,14 @@ constexpr int64_t kDefaultContext = 8192;
 constexpr int kChunk = 2048;
 inline int prompt_chunk(const Geometry& g) { return g.native ? 256 : kChunk; }
 
-/// A lone DFlash session on an NVFP4 pack can use a full batch of target rows to check a greedy lookup proposal.
+/// A lone DFlash session can check a greedy lookup proposal in more target rows than its neural block has: a full batch
+/// on an NVFP4 pack, two blocks on an STQ pack, whose products and decode scratch grow with the rows.
 /// The neural block and the attention scratch keep their own widths.
 constexpr int kLookupRows = kBatchRows;
 inline int verify_rows(const Pack& pack, const model::LoadRequest& req, bool split) {
-    const bool nvfp4 = !pack.has_stq && !pack.mx8 && !pack.geo.native;   // an STQ, 8-bit or GGUF pack keeps the block width
-    return req.sessions <= 1 && req.draft && req.spec == kRows && pack.geo.draft.block == kRows && nvfp4 && !split
-               ? kLookupRows : kRows;
+    const bool lone = req.sessions <= 1 && req.draft && req.spec == kRows && pack.geo.draft.block == kRows;
+    if (!lone || pack.mx8 || pack.geo.native || split) return kRows;   // an 8-bit, GGUF or split pack keeps the block width
+    return pack.has_stq ? 2 * kRows : kLookupRows;
 }
 /// The layers whose residual outputs the DFlash 2 drafter reads (its target_layer_ids), tap j after layer kTapLayers[j].
 constexpr int kTaps = 5;
