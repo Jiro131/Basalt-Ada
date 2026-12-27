@@ -390,13 +390,20 @@ int main(int argc, char** argv) {
 
     int cc_major = 0;
     need_cuda(cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, 0), "cc major");
-    if (cc_major < 12) check(mg::stq_prompt_mode() == mg::StqPromptMode::Fp16Block, "default prompt mode below sm_120 is Fp16Block");
+    if (cc_major == 8) check(mg::stq_prompt_mode() == mg::StqPromptMode::Int8Ada, "default prompt mode on sm_8x is Int8Ada");
+    else if (cc_major < 12) check(mg::stq_prompt_mode() == mg::StqPromptMode::Fp16Block, "default prompt mode below sm_120 is Fp16Block");
     test_all_rates(sc, st, mg::StqPromptMode::Fp16, "fp16->f32", 1e-3);
     test_all_rates(sc, st, mg::StqPromptMode::Hybrid, "fp16->f16", 2e-3);
     test_row_and_chunk_invariance(sc, st, mg::StqPromptMode::Hybrid, "fp16->f16", 2e-3);
     test_prompt_mlp(sc, st, mg::StqPromptMode::Fp16, "fp16", 1.5e-3);
     test_prompt_mlp(sc, st, mg::StqPromptMode::Fp16Block, "fp16-block", 2e-3);
     test_prompt_mlp(sc, st, mg::StqPromptMode::Fp16Block, "fp16-block, up n=56", 2e-3, 56);
+    if (cc_major >= 8 && cc_major < 9) {
+        test_all_rates(sc, st, mg::StqPromptMode::Int8Ada, "int8-ada", 0.025);
+        test_row_and_chunk_invariance(sc, st, mg::StqPromptMode::Int8Ada, "int8-ada", 0.025);
+        test_prompt_mlp(sc, st, mg::StqPromptMode::Int8Ada, "int8-ada", 0.03);
+        test_prompt_mlp(sc, st, mg::StqPromptMode::Int8Ada, "int8-ada, up n=56", 0.03, 56);
+    }
     if (cc_major >= 12) {
         test_all_rates(sc, st, mg::StqPromptMode::Mxfp8All, "mxfp8", 0.06);
         test_row_and_chunk_invariance(sc, st, mg::StqPromptMode::Mxfp8All, "mxfp8", 0.06);

@@ -49,6 +49,7 @@ enum class StqPromptMode {
     Fp16 = 1,       ///< Exact FP16->FP32 path for both Attention and MLP (reference baseline)
     Mxfp8All = 2,   ///< MXFP8 (mxf8f6f4, f32 accum) for both Attention and MLP
     Fp16Block = 3,  ///< FP16 (f16 block accum + f32 outer, as decode) for both Attention and MLP
+    Int8Ada = 4,    ///< Strip-dequantized W8A8 INT8 tensor-core path for sm_8x (single-pass trellis decode)
 };
 
 /// Active prompt mode (defaults to Mxfp8All, below sm_120 to Fp16Block).

@@ -29,3 +29,16 @@ void stq_prompt_mxfp8_mlp(const StqDenseMat& gate, const StqDenseMat& up, const 
                           const StqPromptScratch& sc, cudaStream_t st);
 
 }  // namespace basalt::models::museglimmer::stq_detail
+
+namespace basalt::models::museglimmer {
+
+/// Strip-dequantized W8A8 INT8 prompt GEMM for sm_8x (implemented in stq_prompt_i8.cu).
+void stq_prompt_i8_gemm(const StqDenseMat& m, const void* x, bool x_bf16, float* out, int64_t ld_out, int rows,
+                        const StqPromptScratch& sc, void* stream);
+void stq_prompt_i8_swiglu(const StqDenseMat& gate, const StqDenseMat& up, const void* x, bool x_bf16,
+                          uint16_t* h_bf16, float* h_f32, int rows, const StqPromptScratch& sc, void* stream);
+void stq_prompt_i8_mlp(const StqDenseMat& gate, const StqDenseMat& up, const StqDenseMat& down, const void* x,
+                       bool x_bf16, const float* norm_w, float norm_eps, float* out, int64_t ld_out, int rows,
+                       const StqPromptScratch& sc, void* stream);
+
+}  // namespace basalt::models::museglimmer
