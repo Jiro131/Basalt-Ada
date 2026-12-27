@@ -94,9 +94,24 @@ __device__ __forceinline__ void fold_f16_block(float (&rh0)[4], float (&rh1)[4],
     rh1[3] = fmaf(p1b.y, s1, rh1[3]);
 }
 
+__device__ __forceinline__ uint64_t l2_evict_first_policy() {
+    uint64_t p = 0;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
+#endif
+    return p;
+}
+
 __device__ __forceinline__ void cp_async_cg_16(void* smem_ptr, const void* glob_ptr) {
     const unsigned smem_addr = (unsigned) __cvta_generic_to_shared(smem_ptr);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    // Stream one-shot STQ weight tiles with L2::evict_first so the 10-12 GiB weight stream does not evict
+    // hot SWA KV rings (~38 MiB), activations, norms, and ablation vectors from sm_89's 72 MiB L2 cache.
+    const uint64_t p = l2_evict_first_policy();
+    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n" :: "r"(smem_addr), "l"(glob_ptr), "l"(p));
+#else
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(glob_ptr));
+#endif
 }
 
 __device__ __forceinline__ void cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }

@@ -29,6 +29,14 @@ struct AdaCfg {
     static constexpr int kThreads = 32 * NM * CS * RS / 16;
 };
 
+// Streaming weight cp.async with L2::evict_first so one-shot NVFP4 weights do not evict hot KV rings & activations.
+__device__ __forceinline__ void cp_async_w_evict16(void* smem, const void* gmem) {
+    const unsigned sa = (unsigned) __cvta_generic_to_shared(smem);
+    uint64_t p;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
+    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n" ::"r"(sa), "l"(gmem), "l"(p));
+}
+
 // bytes 0: 16 zero bytes
 __device__ __forceinline__ void cp_async16z(void* smem, const void* gmem, int bytes) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"((unsigned) __cvta_generic_to_shared(smem)), "l"(gmem), "r"(bytes));
@@ -76,7 +84,7 @@ __global__ void __launch_bounds__(AdaCfg<RS, NM, NT, CS>::kThreads) wgemm_ada_ke
 #pragma unroll
                 for (int p = threadIdx.x; p < RS * C::P; p += kThreads) {
                     const int r = p / C::P, q = p % C::P;
-                    cp_async<16>(sm + r * C::CB + ((q ^ swz<F, C::P>(r)) << 4), w + r * (a.K / 2) + q * 16);
+                    cp_async_w_evict16(sm + r * C::CB + ((q ^ swz<F, C::P>(r)) << 4), w + r * (a.K / 2) + q * 16);
                 }
                 const uint8_t* const s = a.sp[mat] + (ln * (a.K / 64) + (int64_t) kc * KB) * 512 + sub * (RS / 8);
 #pragma unroll

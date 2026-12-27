@@ -9,6 +9,7 @@
 #include "basalt/kernels/nvfp4_vhead.hpp"
 
 #include "basalt/kernels/dp4a.hpp"
+#include "basalt/kernels/fp8_e4m3_fast.cuh"
 #include "basalt/kernels/head_proxy.cuh"
 #include "basalt/kernels/narrow_bf16.cuh"
 #include "basalt/kernels/nvfp4_planes.hpp"
@@ -113,7 +114,7 @@ __global__ void nvfp4_vproxy_pack_kernel(const uint8_t* __restrict__ planes, int
 #pragma unroll
     for (int sub = 0; sub < 2; ++sub) {
         const uint8_t sb = scales_base[nvfp4p::scale_index(row, 2 * g + sub, N_IN)];
-        const float d = __half2float(__half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) sb, __NV_E4M3)));
+        const float d = e4m3_to_f32_fast(sb);
         const uint8_t* qc = row_codes + sub * 8;
 #pragma unroll
         for (int b = 0; b < 8; ++b) {

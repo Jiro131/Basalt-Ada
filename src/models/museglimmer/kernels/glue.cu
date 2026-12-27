@@ -3,6 +3,7 @@
 #include "basalt/models/museglimmer/kernels.hpp"
 
 #include "basalt/kernels/bf16_bits.hpp"
+#include "basalt/kernels/fp8_e4m3_fast.cuh"
 #include "basalt/kernels/nvfp4_planes.hpp"
 #include "basalt/kernels/pdl.hpp"
 
@@ -85,7 +86,7 @@ __global__ void __launch_bounds__(kThreads) embed_kernel(const uint8_t* __restri
         const int b = threadIdx.x + j * kThreads;
         if (b >= width / 2) break;
         const uint8_t c = cv[j];
-        const float gs = float(*reinterpret_cast<const __nv_fp8_e4m3*>(&sv[j])) * s2;
+        const float gs = bk::e4m3_to_f32_fast(sv[j]) * s2;
         const float lo = e2m1(c & 15) * gs, hi = e2m1(c >> 4) * gs;
         row[2 * b] = lo;
         row[2 * b + 1] = hi;
@@ -119,7 +120,7 @@ __global__ void __launch_bounds__(kThreads) embed_mx8_kernel(const uint8_t* __re
     for (int j = 0; j < kEmbHeld8; ++j) {
         const int i = threadIdx.x + j * kThreads;
         if (i >= width) break;
-        const float v = ldexpf(float(*reinterpret_cast<const __nv_fp8_e4m3*>(&cv[j])), (int) sv[j] - 127);
+        const float v = ldexpf(bk::e4m3_to_f32_fast(cv[j]), (int) sv[j] - 127);
         row[i] = v;
         ss += v * v;
     }

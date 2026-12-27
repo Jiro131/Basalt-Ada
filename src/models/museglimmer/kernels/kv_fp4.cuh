@@ -4,6 +4,8 @@
 // exact in fp16, so decoding to fp16 rounds nothing. The format's layout is kernels.hpp's kv_cell_bytes. Device inlines.
 #pragma once
 
+#include "basalt/kernels/fp8_e4m3_fast.cuh"
+
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 
@@ -18,7 +20,7 @@ __device__ __forceinline__ uint32_t kv4_scale_code(float amax) {
 }
 
 __device__ __forceinline__ float kv4_scale_value(uint32_t code) {
-    return __half2float(__half(__nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) code, __NV_E4M3)));
+    return basalt::kernels::e4m3_to_f32_fast(code);
 }
 
 /// The E2M1 code (magnitudes 0, .5, 1, 1.5, 2, 3, 4, 6 as 0..7, bit 3 the sign) nearest `v`, ties to the even code; |v| is
@@ -39,7 +41,7 @@ __device__ __forceinline__ uint32_t kv4_code(float v) {
 
 /// Eight channels from four code bytes (channel 2i in byte i's low nibble) and their group's scale byte, as four fp16 pairs.
 __device__ __forceinline__ uint4 kv4_decode8(uint32_t codes, uint32_t scale_code) {
-    const unsigned short sh = __nv_cvt_fp8_to_halfraw((__nv_fp8_storage_t) scale_code, __NV_E4M3).x;
+    const unsigned short sh = basalt::kernels::e4m3_to_f16raw_fast(scale_code);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
     const unsigned sc2 = (unsigned) sh | ((unsigned) sh << 16);
     uint4 out;
@@ -60,15 +62,13 @@ __device__ __forceinline__ uint4 kv4_decode8(uint32_t codes, uint32_t scale_code
         : "r"(codes), "r"(sc2));
     return out;
 #else
-    const float s = __half2float(__ushort_as_half(sh));
-    auto val = [](uint32_t code) {
-        return __half2float(__ushort_as_half((unsigned short) (((code & 8u) << 12) | ((code & 7u) << 9)))) * 16384.0f;
-    };
+    const unsigned sc2_bits = (unsigned) sh | ((unsigned) sh << 16);
+    const __half2 sc2 = *reinterpret_cast<const __half2*>(&sc2_bits);
     __half2 h[4];
 #pragma unroll
     for (int e = 0; e < 4; ++e) {
         const uint32_t b = (codes >> (8 * e)) & 0xffu;
-        h[e] = __floats2half2_rn(val(b & 15u) * s, val(b >> 4) * s);
+        h[e] = __hmul2(basalt::kernels::e2m1x2_to_half2_fast(b), sc2);
     }
     return *reinterpret_cast<uint4*>(h);
 #endif

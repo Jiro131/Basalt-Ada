@@ -59,10 +59,10 @@ __global__ void __launch_bounds__(CfgAda<KF, kKeys>::kThreads, 1)
                     out = kv4_decode8(*reinterpret_cast<const uint32_t*>(codes + 4 * c), scales[h * (HD / kKvGroup4) + c / 2]);
                 } else if constexpr (KF == (int) KvType::F8) {
                     const uint2 w2 = *reinterpret_cast<const uint2*>(crow + (int64_t) h * HD + 8 * c);
-                    const __half2 a0 = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w2.x & 0xffffu), __NV_E4M3));
-                    const __half2 a1 = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w2.x >> 16), __NV_E4M3));
-                    const __half2 a2 = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w2.y & 0xffffu), __NV_E4M3));
-                    const __half2 a3 = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w2.y >> 16), __NV_E4M3));
+                    const __half2 a0 = basalt::kernels::e4m3x2_to_half2_fast(w2.x & 0xffffu);
+                    const __half2 a1 = basalt::kernels::e4m3x2_to_half2_fast(w2.x >> 16);
+                    const __half2 a2 = basalt::kernels::e4m3x2_to_half2_fast(w2.y & 0xffffu);
+                    const __half2 a3 = basalt::kernels::e4m3x2_to_half2_fast(w2.y >> 16);
                     out = make_uint4(*reinterpret_cast<const unsigned*>(&a0), *reinterpret_cast<const unsigned*>(&a1),
                                      *reinterpret_cast<const unsigned*>(&a2), *reinterpret_cast<const unsigned*>(&a3));
                 } else {   // int8: code times group scale, rounded to fp16 once like the sm_90 path
@@ -265,7 +265,7 @@ __global__ void __launch_bounds__(256) stage_cells_kernel(const uint8_t* __restr
         if constexpr (KF == (int) KvType::F8) {
 #pragma unroll
             for (int k = 0; k < 4; ++k) {
-                const __half2 v = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (((k < 2 ? w2.x : w2.y) >> (16 * (k & 1))) & 0xffffu), __NV_E4M3));
+                const __half2 v = basalt::kernels::e4m3x2_to_half2_fast(((k < 2 ? w2.x : w2.y) >> (16 * (k & 1))) & 0xffffu);
                 q[k] = *reinterpret_cast<const unsigned*>(&v);
             }
         } else {   // int8: the code times its group's scale, rounded once

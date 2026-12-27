@@ -283,7 +283,7 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
             __half2 o2[4];
             if constexpr (KF == (int) KvType::F8) {
 #pragma unroll
-                for (int k = 0; k < 4; ++k) o2[k] = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (w[k >> 1] >> (16 * (k & 1))), __NV_E4M3));
+                for (int k = 0; k < 4; ++k) o2[k] = basalt::kernels::e4m3x2_to_half2_fast(w[k >> 1] >> (16 * (k & 1)));
             } else {
                 const float sc = __half2float(reinterpret_cast<const __half*>(raw + C::kRawCodes)[r * (HD / kKvGroup) + (8 * c) / kKvGroup]);
 #pragma unroll
@@ -301,7 +301,7 @@ __global__ void __launch_bounds__(Cfg<RG, kKeys>::kThreads, 1) attn_mma_kernel(M
     const auto conv2 = [&](const uint8_t* raw, int r0, int d0, int r1, int d1) -> unsigned {
         const unsigned u0 = raw[r0 * R::kRow + d0], u1 = raw[r1 * R::kRow + d1];
         if constexpr (KF == (int) KvType::F8) {
-            const __half2 h2 = __half2(__nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t) (u0 | (u1 << 8)), __NV_E4M3));
+            const __half2 h2 = basalt::kernels::e4m3x2_to_half2_fast(u0 | (u1 << 8));
             return *reinterpret_cast<const unsigned*>(&h2);
         } else {
             const __half* sc = reinterpret_cast<const __half*>(raw + R::kCodes);
