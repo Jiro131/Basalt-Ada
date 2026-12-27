@@ -44,6 +44,8 @@ struct DenseRowsArgs {
     // matrix at its own rate. Appended last so w0/w1 keep their parameter offsets.
     int n1;
     uint32_t mult1, mask0_1, mask1_1;
+    // Deterministic cross-CTA split-K count (>= 1, independent of T so rows remain bitwise identical across T).
+    int splits;
 };
 
 /// One matrix's PAIR1 decode parameters (a mixed-rate dual's two matrices differ).

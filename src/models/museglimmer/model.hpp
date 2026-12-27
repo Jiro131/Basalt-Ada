@@ -38,7 +38,7 @@ constexpr int kLookupRows = kBatchRows;
 inline int verify_rows(const Pack& pack, const model::LoadRequest& req, bool split) {
     const bool lone = req.sessions <= 1 && req.draft && req.spec == kRows && pack.geo.draft.block == kRows;
     if (!lone || pack.mx8 || pack.geo.native || split) return kRows;   // an 8-bit, GGUF or split pack keeps the block width
-    return pack.has_stq ? 2 * kRows : kLookupRows;
+    return kLookupRows;
 }
 /// The layers whose residual outputs the DFlash 2 drafter reads (its target_layer_ids), tap j after layer kTapLayers[j].
 constexpr int kTaps = 5;

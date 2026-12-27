@@ -51,13 +51,13 @@ struct DynWsPolicy {
 
 template<int T_MAX>
 union Ws4Smem {
-    uint32_t wsmem[kDecodeWarps][2][256];    // 8 KiB (live during the K-loop)
+    uint32_t wsmem[kDecodeWarps][3][256];    // 12 KiB (live during the K-loop, 6 blk/SM = 72 KiB <= 99 KiB)
     float part[2][kDecodeWarps][T_MAX][16];  // 8 KiB (ws16) or 16 KiB (ws32), live after the K-loop
 };
 
 template<int G_MAX, int T_MAX, class Policy>
-__device__ __forceinline__ void ws4_stage(const DenseRowsArgs& a, unsigned bx, unsigned by, int warp, int lane,
-                                          Ws4Smem<T_MAX>& sm) {
+__device__ __forceinline__ void ws4_stage(const DenseRowsArgs& a, unsigned bx, unsigned by, unsigned sk, int warp,
+                                          int lane, Ws4Smem<T_MAX>& sm) {
     using LW = typename Policy::LW;
     const int pbands = a.rows / 32, m = (int) bx / pbands, pb = (int) bx % pbands;
     const int tok0 = (G_MAX == 2) ? 0 : (int) by * T_MAX;
@@ -66,7 +66,10 @@ __device__ __forceinline__ void ws4_stage(const DenseRowsArgs& a, unsigned bx, u
     const LW lw = Policy::make(lane, n);
     const PairParams pp{(m == 0) ? a.mult : a.mult1, (m == 0) ? a.mask0 : a.mask0_1, (m == 0) ? a.mask1 : a.mask1_1};
     const int kt_n = a.K / 16, nb = a.K / kHad;
-    const int b0 = warp * nb / kDecodeWarps, b1 = (warp + 1) * nb / kDecodeWarps;
+    const int total_warps = a.splits * kDecodeWarps;
+    const int gw = (int) sk * kDecodeWarps + warp;
+    const int b0 = gw * nb / total_warps, b1 = (gw + 1) * nb / total_warps;
+    const int nh = 2 * (b1 - b0);
     const uint32_t* pair_tiles = (m == 0 ? a.w0 : a.w1) + (size_t) pb * (size_t) kt_n * (size_t) n;
 
     auto issue_half = [&](int stage, int hidx) {
@@ -78,7 +81,8 @@ __device__ __forceinline__ void ws4_stage(const DenseRowsArgs& a, unsigned bx, u
         }
         cp_async_commit();
     };
-    if (b0 < b1) issue_half(0, 2 * b0);
+    if (nh > 0) issue_half(0, 2 * b0);
+    if (nh > 1) issue_half(1, 2 * b0 + 1);
     bk::pdl_wait();
 
     const int gid = lane >> 2, tig = lane & 3;
@@ -93,26 +97,33 @@ __device__ __forceinline__ void ws4_stage(const DenseRowsArgs& a, unsigned bx, u
     float rh1[G_MAX][4] = {};
 
     if (b0 < b1) {
-        int stage = 0;
+        int step = 0;
 #pragma unroll 1
         for (int b = b0; b < b1; ++b) {
             uint32_t dh0[G_MAX][2] = {};
             uint32_t dh1[G_MAX][2] = {};
 #pragma unroll 1
-            for (int half = 0; half < 2; ++half) {
-                const bool has_next = (half == 0) || (b + 1 < b1);
-                if (has_next) issue_half(stage ^ 1, 2 * b + half + 1);
-                if (has_next) cp_async_wait<1>();
+            for (int half = 0; half < 2; ++half, ++step) {
+                const int nxt = step + 2;
+                if (nxt < nh) issue_half(nxt % 3, 2 * b0 + nxt);
+                const uint2* xh_i = hi_m + (size_t) (8 * b + 4 * half) * (size_t) kt_stride;
+                uint2 hv_cur[G_MAX];
+#pragma unroll
+                for (int g = 0; g < G_MAX; ++g) hv_cur[g] = __ldg(xh_i + t_off[g]);
+                const int rem = nh - 1 - step;
+                if (rem >= 2) cp_async_wait<2>();
+                else if (rem == 1) cp_async_wait<1>();
                 else cp_async_wait<0>();
                 __syncwarp();
-                const uint32_t* cur = sm.wsmem[warp][stage];
-                const uint2* xh_i = hi_m + (size_t) (8 * b + 4 * half) * (size_t) kt_stride;
-#pragma unroll 1
-                for (int i = 0; i < 4; ++i) {
-                    uint2 hv[G_MAX];
+                const uint32_t* cur = sm.wsmem[warp][step % 3];
 #pragma unroll
-                    for (int g = 0; g < G_MAX; ++g) hv[g] = __ldg(xh_i + t_off[g]);
-                    xh_i += kt_stride;
+                for (int i = 0; i < 4; ++i) {
+                    uint2 hv_nxt[G_MAX];
+                    if (i < 3) {
+                        const uint2* xh_n = xh_i + (size_t) (i + 1) * (size_t) kt_stride;
+#pragma unroll
+                        for (int g = 0; g < G_MAX; ++g) hv_nxt[g] = __ldg(xh_n + t_off[g]);
+                    }
                     const uint32_t* t0 = cur + i * n;
                     const uint32_t* t1 = t0 + W;
                     uint32_t w0[LW::NW], af[4];
@@ -120,15 +131,18 @@ __device__ __forceinline__ void ws4_stage(const DenseRowsArgs& a, unsigned bx, u
                     for (int j = 0; j < LW::NW; ++j) w0[j] = t0[lw.idx[j]];
                     Policy::frag(lw, w0, pp, af);
 #pragma unroll
-                    for (int g = 0; g < G_MAX; ++g) mma16816_f16(dh0[g], af, hv[g].x, hv[g].y);
+                    for (int g = 0; g < G_MAX; ++g) mma16816_f16(dh0[g], af, hv_cur[g].x, hv_cur[g].y);
 #pragma unroll
                     for (int j = 0; j < LW::NW; ++j) w0[j] = t1[lw.idx[j]];
                     Policy::frag(lw, w0, pp, af);
 #pragma unroll
-                    for (int g = 0; g < G_MAX; ++g) mma16816_f16(dh1[g], af, hv[g].x, hv[g].y);
+                    for (int g = 0; g < G_MAX; ++g) mma16816_f16(dh1[g], af, hv_cur[g].x, hv_cur[g].y);
+                    if (i < 3) {
+#pragma unroll
+                        for (int g = 0; g < G_MAX; ++g) hv_cur[g] = hv_nxt[g];
+                    }
                 }
                 __syncwarp();
-                stage ^= 1;
             }
             const float* inv_b = inv_m + (size_t) b * (size_t) a.T;
 #pragma unroll
@@ -160,7 +174,7 @@ __device__ __forceinline__ void ws4_stage(const DenseRowsArgs& a, unsigned bx, u
         }
     }
     __syncthreads();
-    float* om = a.out + (size_t) m * (size_t) a.T * (size_t) a.rows;
+    float* om = a.out + ((size_t) m + (size_t) sk) * (size_t) a.T * (size_t) a.rows;
     for (int idx = (int) threadIdx.x; idx < 32 * n_tok; idx += 32 * kDecodeWarps) {
         const int c = idx >> 5, o = idx & 31, s2 = o >> 4, o16 = o & 15;
         float v = sm.part[s2][0][c][o16];
@@ -172,22 +186,20 @@ __device__ __forceinline__ void ws4_stage(const DenseRowsArgs& a, unsigned bx, u
 
 template<class Policy>
 __global__ void __launch_bounds__(32 * kDecodeWarps, 6) stq_dense_ws16_kernel(DenseRowsArgs a) {
-    alignas(16) __shared__ Ws4Smem<16> sm;
-    ws4_stage<2, 16, Policy>(a, blockIdx.x, 0u, threadIdx.x >> 5, threadIdx.x & 31, sm);
+    alignas(128) __shared__ Ws4Smem<16> sm;
+    ws4_stage<2, 16, Policy>(a, blockIdx.x, 0u, blockIdx.z, threadIdx.x >> 5, threadIdx.x & 31, sm);
 }
 
 template<class Policy>
 __global__ void __launch_bounds__(32 * kDecodeWarps, 4) stq_dense_ws32_kernel(DenseRowsArgs a) {
-    alignas(16) __shared__ Ws4Smem<32> sm;
-    ws4_stage<4, 32, Policy>(a, blockIdx.x, blockIdx.y, threadIdx.x >> 5, threadIdx.x & 31, sm);
+    alignas(128) __shared__ Ws4Smem<32> sm;
+    ws4_stage<4, 32, Policy>(a, blockIdx.x, blockIdx.y, blockIdx.z, threadIdx.x >> 5, threadIdx.x & 31, sm);
 }
 
 template<class Kernel>
 void launch_ws_grid(Kernel kernel, dim3 grd, dim3 blk, int blk_per_sm, cudaStream_t st, const DenseRowsArgs& a) {
-    // Same Blackwell sub-wave PDL load-imbalance guard as stq_dense.cu (launch_t8_grid): grids smaller than 1 full
-    // wave (sm_count * blk_per_sm) launch plain so all SMs receive an even share of blocks.
     const unsigned wave = (unsigned) current_device_sm_count() * (unsigned) blk_per_sm;
-    if (grd.x * grd.y < wave) {
+    if (grd.x * grd.y * grd.z < wave) {
         (void) bk::pdl_consume_plain();
         kernel<<<grd, blk, 0, st>>>(a);
     } else {
@@ -211,13 +223,16 @@ struct LaunchWs32 {
 template<class Launcher>
 void dispatch_ws(const DenseRowsArgs& a, dim3 grd, dim3 blk, int blk_per_sm, cudaStream_t st) {
     if (a.n_mat == 2 && a.n != a.n1) {
-        // Mixed-rate dual: stq_dense_swiglu / stq_dense_mlp keep both rates within one Dyn bucket.
         if (a.n <= 42 && a.n1 <= 42) Launcher::template run<DynWsPolicy<1>>(grd, blk, blk_per_sm, st, a);
         else Launcher::template run<DynWsPolicy<2>>(grd, blk, blk_per_sm, st, a);
     } else {
-        // Static rates: the hot 40..64 (the -v2 packs' 46..62 among them); every other rate runs dynamic.
         switch (a.n) {
+            case 34: Launcher::template run<StaticWsPolicy<34>>(grd, blk, blk_per_sm, st, a); break;
+            case 36: Launcher::template run<StaticWsPolicy<36>>(grd, blk, blk_per_sm, st, a); break;
+            case 38: Launcher::template run<StaticWsPolicy<38>>(grd, blk, blk_per_sm, st, a); break;
             case 40: Launcher::template run<StaticWsPolicy<40>>(grd, blk, blk_per_sm, st, a); break;
+            case 42: Launcher::template run<StaticWsPolicy<42>>(grd, blk, blk_per_sm, st, a); break;
+            case 44: Launcher::template run<StaticWsPolicy<44>>(grd, blk, blk_per_sm, st, a); break;
             case 46: Launcher::template run<StaticWsPolicy<46>>(grd, blk, blk_per_sm, st, a); break;
             case 48: Launcher::template run<StaticWsPolicy<48>>(grd, blk, blk_per_sm, st, a); break;
             case 50: Launcher::template run<StaticWsPolicy<50>>(grd, blk, blk_per_sm, st, a); break;
@@ -240,12 +255,13 @@ void dispatch_ws(const DenseRowsArgs& a, dim3 grd, dim3 blk, int blk_per_sm, cud
 
 void launch_dense_ws(const DenseRowsArgs& a, cudaStream_t st) {
     const unsigned gx = (unsigned) (a.n_mat * (a.rows / 32));
+    const unsigned gz = (unsigned) a.splits;
     const dim3 blk(32 * kDecodeWarps);
     if (a.T <= 16) {
-        dispatch_ws<LaunchWs16>(a, dim3(gx, 1u), blk, 6, st);
+        dispatch_ws<LaunchWs16>(a, dim3(gx, 1u, gz), blk, 6, st);
     } else {
         const unsigned gy = a.T <= 32 ? 1u : 2u;
-        dispatch_ws<LaunchWs32>(a, dim3(gx, gy), blk, 4, st);
+        dispatch_ws<LaunchWs32>(a, dim3(gx, gy, gz), blk, 4, st);
     }
 }
 

@@ -218,17 +218,12 @@ __global__ void __launch_bounds__(kPackThreads) add_norm_pack_kernel(float* __re
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int n = (width - tid + kPackThreads - 1) / kPackThreads;
     const int n1 = tid < kThreads ? (width - tid + kThreads - 1) / kThreads : 0;
-    float wv[kPackHeld], nv[kPackHeld], dv[kPackHeld], d1[kHeld];
+    float wv[kPackHeld], nv[kPackHeld];
 #pragma unroll
     for (int j = 0; j < kPackHeld; ++j) {
         const int i = tid + j * kPackThreads;
         wv[j] = j < n ? w[i] : 0.f;
         nv[j] = j < n ? w_next[i] : 0.f;
-        if constexpr (kAblate) dv[j] = j < n ? ablate_dir[i] : 0.f;
-    }
-    if constexpr (kAblate) {
-#pragma unroll
-        for (int j = 0; j < kHeld; ++j) d1[j] = j < n1 ? ablate_dir[tid + j * kThreads] : 0.f;
     }
     bk::pdl_launch_dependents();   // the product after it stages its weights meanwhile
     bk::pdl_wait();
@@ -246,10 +241,11 @@ __global__ void __launch_bounds__(kPackThreads) add_norm_pack_kernel(float* __re
         xv[j] = j < n ? xr[tid + j * kPackThreads] : 0.f;
     }
     if constexpr (kAblate) {
+        // Stream ablate_dir (~26 KiB, L1-resident) instead of holding 48 extra floats in registers.
         float dot = 0.f;
 #pragma unroll
         for (int j = 0; j < kHeld; ++j)
-            if (j < n1) dot = __fmaf_rn(y1[j], d1[j], dot);
+            if (j < n1) dot = __fmaf_rn(y1[j], __ldg(ablate_dir + tid + j * kThreads), dot);
 #pragma unroll
         for (int o = 16; o; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
         if (lane == 0 && warp < kThreads / 32) part[warp] = dot;
@@ -264,10 +260,10 @@ __global__ void __launch_bounds__(kPackThreads) add_norm_pack_kernel(float* __re
         __syncthreads();   // part and total are reused below
 #pragma unroll
         for (int j = 0; j < kHeld; ++j)
-            if (j < n1) y1[j] = __fmaf_rn(coeff, d1[j], y1[j]);
+            if (j < n1) y1[j] = __fmaf_rn(coeff, __ldg(ablate_dir + tid + j * kThreads), y1[j]);
 #pragma unroll
         for (int j = 0; j < kPackHeld; ++j)
-            if (j < n) yv[j] = __fmaf_rn(coeff, dv[j], yv[j]);
+            if (j < n) yv[j] = __fmaf_rn(coeff, __ldg(ablate_dir + tid + j * kPackThreads), yv[j]);
     }
     float ss = 0.f;
 #pragma unroll
