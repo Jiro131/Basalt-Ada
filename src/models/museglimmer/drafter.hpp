@@ -102,6 +102,18 @@ struct DraftState {
     float* tree_scale = nullptr;     ///< device [2][kTreeNodes]: candidate_tree's unary and coupling scales by depth
     bool tree_ready = false;         ///< tree_h holds the last draft_begin's tree
     int tree_offered = 0;            ///< the nodes after the root that draft_end offered
+
+    void clear_offer() {
+        pending = 0;
+        tree_ready = false;
+        tree_offered = 0;
+    }
+
+    void rewind(int64_t pos) {
+        end = std::min(end, pos);
+        from = std::min(from, end);
+        clear_offer();
+    }
 };
 
 /// A lone session's drafter pass as a CUDA graph. The graph keeps the addresses and row counts it was captured with, so it is
