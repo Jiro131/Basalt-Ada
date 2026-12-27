@@ -130,11 +130,16 @@ __global__ void __launch_bounds__(kHad) stq_dense_in_kernel(const void* x, bool 
     dense_in_stage(blockIdx.x, blockIdx.y, threadIdx.x, sm, smax, x, x_bf16, suh0, suh1, hi, inv, K, T);
 }
 
-// ---- Stage 2a: unified T = 1..8 band-pair (32 outputs/block, 3-stage cp.async.cg, 1 mma/band/tile, all-reg accum) ----
+// ---- Stage 2a: unified T = 1..8 band-pair (32 outputs/block, 2-stage cp.async.cg, 8 KiB union SMEM, 8 blk/SM) ----
+
+union T8Smem {
+    uint32_t wsmem[kDecodeWarps][2][256];  // 8 KiB (live during the K-loop)
+    float part[2][kDecodeWarps][8][16];    // 4 KiB (live after the K-loop)
+};
 
 template<class Policy>
 __device__ __forceinline__ void t8_stage(const DenseRowsArgs& a, unsigned bx, unsigned sk, int warp, int lane,
-                                         float (*part)[kDecodeWarps][8][16], uint32_t (*wsmem)[3][256]) {
+                                         T8Smem& sm) {
     using LW = typename Policy::LW;
     const int pbands = a.rows / 32, m = (int) bx / pbands, pb = (int) bx % pbands;
     const int n = Policy::rate_n(a, m);
@@ -145,20 +150,18 @@ __device__ __forceinline__ void t8_stage(const DenseRowsArgs& a, unsigned bx, un
     const int total_warps = a.splits * kDecodeWarps;
     const int gw = (int) sk * kDecodeWarps + warp;
     const int b0 = gw * nb / total_warps, b1 = (gw + 1) * nb / total_warps;
-    const int nh = 2 * (b1 - b0);
     const uint32_t* pair_tiles = (m == 0 ? a.w0 : a.w1) + (size_t) pb * (size_t) kt_n * (size_t) n;
 
     auto issue_half = [&](int stage, int hidx) {
         const uint4* src4 = (const uint4*) (pair_tiles + (size_t) (4 * hidx) * (size_t) n);
-        uint4* dst4 = (uint4*) wsmem[warp][stage];
+        uint4* dst4 = (uint4*) sm.wsmem[warp][stage];
         if (lane < n) cp_async_cg_16(dst4 + lane, src4 + lane);
         if constexpr (!Policy::kStatic || Policy::kN > 32) {
             if (lane + 32 < n) cp_async_cg_16(dst4 + lane + 32, src4 + lane + 32);
         }
         cp_async_commit();
     };
-    if (nh > 0) issue_half(0, 2 * b0);
-    if (nh > 1) issue_half(1, 2 * b0 + 1);
+    if (b0 < b1) issue_half(0, 2 * b0);
     bk::pdl_wait();
 
     const int gid = lane >> 2, tig = lane & 3;
@@ -173,25 +176,23 @@ __device__ __forceinline__ void t8_stage(const DenseRowsArgs& a, unsigned bx, un
     float rh1[4] = {0.f, 0.f, 0.f, 0.f};
 
     if (b0 < b1) {
-        int step = 0;
+        int stage = 0;
 #pragma unroll 1
         for (int b = b0; b < b1; ++b) {
             uint32_t dh0[2] = {0u, 0u};
             uint32_t dh1[2] = {0u, 0u};
 #pragma unroll 1
-            for (int half = 0; half < 2; ++half, ++step) {
-                const int nxt = step + 2;
-                if (nxt < nh) issue_half(nxt % 3, 2 * b0 + nxt);
+            for (int half = 0; half < 2; ++half) {
+                const bool has_next = (half == 0) || (b + 1 < b1);
+                if (has_next) issue_half(stage ^ 1, 2 * b + half + 1);
                 const uint2* xh_h = xh + (size_t) (8 * b + 4 * half) * (size_t) kt_stride;
                 uint2 h[4];
 #pragma unroll
                 for (int i = 0; i < 4; ++i) h[i] = __ldg(xh_h + i * kt_stride);
-                const int rem = nh - 1 - step;
-                if (rem >= 2) cp_async_wait<2>();
-                else if (rem == 1) cp_async_wait<1>();
+                if (has_next) cp_async_wait<1>();
                 else cp_async_wait<0>();
                 __syncwarp();
-                const uint32_t* cur = wsmem[warp][step % 3];
+                const uint32_t* cur = sm.wsmem[warp][stage];
                 auto body = [&](int i, uint2 hv) {
                     const uint32_t* t0 = cur + i * n;
                     const uint32_t* t1 = t0 + W;
@@ -208,40 +209,41 @@ __device__ __forceinline__ void t8_stage(const DenseRowsArgs& a, unsigned bx, un
 #pragma unroll
                 for (int i = 0; i < 4; ++i) body(i, h[i]);
                 __syncwarp();
+                stage ^= 1;
             }
             const float* inv_b = inv_m + (size_t) b * (size_t) a.T;
             fold_f16_block(rh0, rh1, dh0, dh1, __ldg(inv_b + c0), __ldg(inv_b + c1));
         }
     }
     bk::pdl_launch_dependents();
+    __syncthreads();
     if (ec0 < a.T) {
-        part[0][warp][ec0][gid] = rh0[0];
-        part[0][warp][ec0][gid + 8] = rh0[2];
-        part[1][warp][ec0][gid] = rh1[0];
-        part[1][warp][ec0][gid + 8] = rh1[2];
+        sm.part[0][warp][ec0][gid] = rh0[0];
+        sm.part[0][warp][ec0][gid + 8] = rh0[2];
+        sm.part[1][warp][ec0][gid] = rh1[0];
+        sm.part[1][warp][ec0][gid + 8] = rh1[2];
     }
     if (ec1 < a.T) {
-        part[0][warp][ec1][gid] = rh0[1];
-        part[0][warp][ec1][gid + 8] = rh0[3];
-        part[1][warp][ec1][gid] = rh1[1];
-        part[1][warp][ec1][gid + 8] = rh1[3];
+        sm.part[0][warp][ec1][gid] = rh0[1];
+        sm.part[0][warp][ec1][gid + 8] = rh0[3];
+        sm.part[1][warp][ec1][gid] = rh1[1];
+        sm.part[1][warp][ec1][gid + 8] = rh1[3];
     }
     __syncthreads();
     float* om = a.out + ((size_t) m + (size_t) sk) * (size_t) a.T * (size_t) a.rows;
     for (int idx = (int) threadIdx.x; idx < 32 * a.T; idx += 32 * kDecodeWarps) {
         const int c = idx >> 5, o = idx & 31, s2 = o >> 4, o16 = o & 15;
-        float v = part[s2][0][c][o16];
+        float v = sm.part[s2][0][c][o16];
 #pragma unroll
-        for (int w = 1; w < kDecodeWarps; ++w) v += part[s2][w][c][o16];
+        for (int w = 1; w < kDecodeWarps; ++w) v += sm.part[s2][w][c][o16];
         om[(size_t) c * (size_t) a.rows + 32 * pb + o] = v;
     }
 }
 
 template<class Policy>
 __global__ void __launch_bounds__(32 * kDecodeWarps, 6) stq_dense_t8_kernel(DenseRowsArgs a) {
-    __shared__ float part[2][kDecodeWarps][8][16];
-    alignas(128) __shared__ uint32_t wsmem[kDecodeWarps][3][256];
-    t8_stage<Policy>(a, blockIdx.x, blockIdx.y, threadIdx.x >> 5, threadIdx.x & 31, part, wsmem);
+    alignas(128) __shared__ T8Smem sm;
+    t8_stage<Policy>(a, blockIdx.x, blockIdx.y, threadIdx.x >> 5, threadIdx.x & 31, sm);
 }
 
 // ---- Stage 3: output Hadamard-128 * svh (Store, SwiGLU, or fused SwiGLU + down input Hadamard/scale) -----------------
@@ -354,11 +356,11 @@ void validate_mat(const StqDenseMat& m, int T, const StqDecodeScratch& sc) {
 
 int pick_splits(int64_t rows, int64_t K, bool allow_split, int64_t max_out) {
     if (!allow_split || rows <= 0 || max_out < rows) return 1;
+    // Only split wide-K, narrow-N projections (e.g. ffn_down 6656 x 26624) where grid < 2*SM and nb is evenly divisible.
     const int max_s = (int) std::min<int64_t>(4, (2 * max_out) / rows);
     const int pbands = (int) (rows / 32), nb = (int) (K / kHad);
     const int sms = current_device_sm_count();
-    if (max_s >= 3 && pbands < sms * 2 && nb >= 24 && (nb % (kDecodeWarps * 3) == 0)) return 3;
-    if (max_s >= 2 && pbands < sms * 3 && nb >= 16) return 2;
+    if (max_s >= 2 && pbands < sms * 2 && nb >= 128 && (nb % (kDecodeWarps * 2) == 0)) return 2;
     return 1;
 }
 

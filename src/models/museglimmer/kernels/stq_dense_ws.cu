@@ -51,7 +51,7 @@ struct DynWsPolicy {
 
 template<int T_MAX>
 union Ws4Smem {
-    uint32_t wsmem[kDecodeWarps][3][256];    // 12 KiB (live during the K-loop, 6 blk/SM = 72 KiB <= 99 KiB)
+    uint32_t wsmem[kDecodeWarps][2][256];    // 8 KiB (live during the K-loop, 6 blk/SM = 48 KiB default SMEM)
     float part[2][kDecodeWarps][T_MAX][16];  // 8 KiB (ws16) or 16 KiB (ws32), live after the K-loop
 };
 
@@ -69,7 +69,6 @@ __device__ __forceinline__ void ws4_stage(const DenseRowsArgs& a, unsigned bx, u
     const int total_warps = a.splits * kDecodeWarps;
     const int gw = (int) sk * kDecodeWarps + warp;
     const int b0 = gw * nb / total_warps, b1 = (gw + 1) * nb / total_warps;
-    const int nh = 2 * (b1 - b0);
     const uint32_t* pair_tiles = (m == 0 ? a.w0 : a.w1) + (size_t) pb * (size_t) kt_n * (size_t) n;
 
     auto issue_half = [&](int stage, int hidx) {
@@ -81,8 +80,7 @@ __device__ __forceinline__ void ws4_stage(const DenseRowsArgs& a, unsigned bx, u
         }
         cp_async_commit();
     };
-    if (nh > 0) issue_half(0, 2 * b0);
-    if (nh > 1) issue_half(1, 2 * b0 + 1);
+    if (b0 < b1) issue_half(0, 2 * b0);
     bk::pdl_wait();
 
     const int gid = lane >> 2, tig = lane & 3;
@@ -97,25 +95,23 @@ __device__ __forceinline__ void ws4_stage(const DenseRowsArgs& a, unsigned bx, u
     float rh1[G_MAX][4] = {};
 
     if (b0 < b1) {
-        int step = 0;
+        int stage = 0;
 #pragma unroll 1
         for (int b = b0; b < b1; ++b) {
             uint32_t dh0[G_MAX][2] = {};
             uint32_t dh1[G_MAX][2] = {};
 #pragma unroll 1
-            for (int half = 0; half < 2; ++half, ++step) {
-                const int nxt = step + 2;
-                if (nxt < nh) issue_half(nxt % 3, 2 * b0 + nxt);
+            for (int half = 0; half < 2; ++half) {
+                const bool has_next = (half == 0) || (b + 1 < b1);
+                if (has_next) issue_half(stage ^ 1, 2 * b + half + 1);
                 const uint2* xh_i = hi_m + (size_t) (8 * b + 4 * half) * (size_t) kt_stride;
                 uint2 hv_cur[G_MAX];
 #pragma unroll
                 for (int g = 0; g < G_MAX; ++g) hv_cur[g] = __ldg(xh_i + t_off[g]);
-                const int rem = nh - 1 - step;
-                if (rem >= 2) cp_async_wait<2>();
-                else if (rem == 1) cp_async_wait<1>();
+                if (has_next) cp_async_wait<1>();
                 else cp_async_wait<0>();
                 __syncwarp();
-                const uint32_t* cur = sm.wsmem[warp][step % 3];
+                const uint32_t* cur = sm.wsmem[warp][stage];
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
                     uint2 hv_nxt[G_MAX];
@@ -143,6 +139,7 @@ __device__ __forceinline__ void ws4_stage(const DenseRowsArgs& a, unsigned bx, u
                     }
                 }
                 __syncwarp();
+                stage ^= 1;
             }
             const float* inv_b = inv_m + (size_t) b * (size_t) a.T;
 #pragma unroll
