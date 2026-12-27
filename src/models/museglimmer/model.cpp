@@ -20,6 +20,7 @@
 #include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/nvfp4_planes.hpp"
+#include "basalt/kernels/nvfp4_vhead.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 #include "basalt/platform/memory.hpp"
@@ -679,6 +680,28 @@ model::Result MuseGlimmerModel::plan(const model::LoadRequest& req, core::LoadPl
     if (one_conv > free_b)
         return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(one_conv >> 20) +
                                                             " MiB, " + std::to_string(free_b >> 20) + " MiB available; lower --max-context")};
+    // Optional 2-bit two-stage head proxy (~401 MiB for E=6656, V=202112): enabled whenever single-card NVFP4 head has headroom.
+    if (!cut_.split() && !g.native && !pack_.mx8 && !head_.native() &&
+        kernels::nvfp4_vhead_supported((int) E, (int) head_.rows, 1)) {
+        const uint64_t pb = kernels::nvfp4_vproxy_bytes((int) E, head_.rows);
+        const uint64_t sb = kernels::nvfp4_vhead_scratch_bytes();
+        if (free_b > one_conv + pb + sb + 512 * kMiB) {
+            load_dev_ = device_;
+            vproxy_ = device_buf(pb);
+            vhead_scr_ = vproxy_ ? device_buf(sb) : nullptr;
+            if (vproxy_ && vhead_scr_) {
+                kernels::nvfp4_vproxy_pack(head_.w, (int) E, head_.rows, vproxy_, nullptr);
+                cudaMemset(vhead_scr_, 0, sb);
+                cudaStreamSynchronize(nullptr);
+                basalt::core::gpu_mem_info(&free_b, &total_b);
+                basalt::log::info("basalt museglimmer", "two-stage 2-bit head proxy ready (%.1f MiB)",
+                                  (double) (pb + sb) / (double) kMiB);
+            } else {
+                vproxy_ = vhead_scr_ = nullptr;
+                (void) cudaGetLastError();
+            }
+        }
+    }
     std::vector<model::KvFloorLaid> laid;
     if (const std::string e = model::plan_kv_floor(req.kv_floor, {{floor_shape_, free_b - one_conv, UINT64_MAX, 0, floor_shape_.plan.conv(want)}}, laid);
         !e.empty())

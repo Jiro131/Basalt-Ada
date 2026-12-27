@@ -70,6 +70,7 @@ struct Shared {
     StqDecodeScratch stq;                                                // dense STQ decode scratch (when pack.has_stq)
     float* attn_scr = nullptr;
     float* hraw = nullptr;                                               // raw head rows, reused by the drafter
+    void* h_q8 = nullptr;                                                // Q8_1 head inputs for two-stage 2-bit head proxy
     float* blog = nullptr;                                               // a batch's logits [R][V]
     int32_t* io = nullptr;                                               // tokens [R], positions [R]
     int32_t* tree = nullptr;                                             // a tree window's key tables [kRows][kTreeSlots], then its rows' depths [kRows]
@@ -222,13 +223,14 @@ private:
     int64_t stage(const int32_t* tokens, int rows, int64_t pos0, const int32_t* positions);
     /// `tree`: the rows' key tables staged in tree_h_ (a tree window's rows; positions then each row's own)
     bool forward(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err, const int32_t* positions = nullptr,
-                 bool tree = false);
+                 bool tree = false, bool use_vhead = false);
     bool check(std::string& err);
     KvSegs kv_segs(int l) const;
     void attn_rows(const Attn& a, int64_t qd, int rows, cudaStream_t st);
     void product(const Shared& x, const Mat& m, float* y, int64_t ld_y, int rows, const void* act, cudaStream_t st);
     void mx8_mlp(const Shared& x, const LayerWeights& w, int rows, cudaStream_t st);
-    void body(int rows, int head, int64_t full_keys, float* logits, bool tree = false);
+    void body(int rows, int head, int64_t full_keys, float* logits, bool tree = false, bool use_vhead = false);
+    bool ensure_exact_logits(std::string& err);
     // layers l0 .. l1 - 1 on the rows in x (x.act holds layer l0's attention input; after the last layer x.xn holds the
     // final norm's output, else x.act the next layer's attention input), on stream st
     void layers(Shared& x, int l0, int l1, int rows, int64_t full_keys, cudaStream_t st, bool tree = false);
@@ -303,6 +305,8 @@ private:
     int history_len_ = 0;
     bk::SamplerParams sampling_;
     int head_rows_ = 0;
+    int win_rows_ = 0;
+    bool head_exact_ = true;
     std::unique_ptr<DraftState> ds_;         // with a drafter: the rings and the last block's drafts
     SoloGraph block_graph_;                  // draft_solo's
     std::map<int, SoloGraph> commit_graphs_; // draft_commit's, by rows

@@ -1,8 +1,26 @@
 // src/models/museglimmer/session_decode.cpp - a Muse Glimmer session's decode windows (its own and a batch's) and the sampling
 // calls on a window's rows.
 #include "models/museglimmer/session_internal.hpp"
+#include "basalt/kernels/nvfp4_vhead.hpp"
 
 namespace basalt::models::museglimmer {
+
+namespace {
+bool request_allows_vhead(const model::DecodeRequest& r, bool last, bool has_bias) {
+    if (last && r.logits) return false;
+    if (has_bias) return false;
+    if (r.history && r.history_len > 0) return false;
+    if (!r.sampling) return true;
+    const auto& sp = *r.sampling;
+    if (sp.logit_bias || sp.allow_mask || sp.top_ids) return false;
+    if (sp.penalty_last_n != 0 &&
+        (sp.penalty_repeat != 1.0f || sp.penalty_freq != 0.0f || sp.penalty_present != 0.0f))
+        return false;
+    if (sp.think_temperature > 0.0f) return false;
+    if (sp.greedy || sp.temperature <= 0.0f) return true;
+    return sp.top_k > 0 && sp.top_k <= bk::kNvfp4VheadMaxCols;
+}
+}  // namespace
 
 model::Result Session::decode_window(const model::DecodeRequest& r) {
     if (r.n_tokens < 1) return {model::Status::Error, "museglimmer: an empty window"};
@@ -18,10 +36,16 @@ model::Result Session::decode_window(const model::DecodeRequest& r) {
         const bool last = t0 + n == r.n_tokens;
         const bool want = r.row_tokens || (last && (r.next_token || r.logits));
         const int head = !want ? 0 : r.row_tokens ? n : 1;
-        if (!forward(r.tokens + t0, n, r.pos + t0, head, err)) return {model::Status::Error, "museglimmer: " + err};
+        const bool use_vh = head > 0 && !view_ && !m_.cut().split() && m_.vproxy() && m_.vhead_scratch() && x_->h_q8 &&
+                            bk::nvfp4_vhead_supported(g_.n_embd, (int) m_.head().rows, head) &&
+                            request_allows_vhead(r, last, draws_.bias());
+        if (!forward(r.tokens + t0, n, r.pos + t0, head, err, nullptr, false, use_vh))
+            return {model::Status::Error, "museglimmer: " + err};
         draft_commit(x_->draft.dacc, n, r.pos + t0, stream_);
         for (int i = 0; i < n; ++i) hist_.push_back(r.tokens[t0 + i]);
         head_rows_ = head;
+        win_rows_ = n;
+        head_exact_ = !use_vh;
         if (!want) continue;
         const int32_t* p = draw(r, t0, head, err, stream_);
         if (!p || core::window_sync::host_sync(stream_) != cudaSuccess) return {model::Status::Error, "museglimmer: the pick failed"};
@@ -72,11 +96,16 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
         for (int u = t; u >= 0; u = par[u]) row[1 + dep[u]] = (int32_t) (r.pos + u);
     }
     std::string err;
-    if (!forward(tok, N, r.pos, N, err, pos, true)) {
+    const bool use_vh = !view_ && !m_.cut().split() && m_.vproxy() && m_.vhead_scratch() && x_->h_q8 &&
+                        bk::nvfp4_vhead_supported(g_.n_embd, (int) m_.head().rows, N) &&
+                        request_allows_vhead(r, true, draws_.bias());
+    if (!forward(tok, N, r.pos, N, err, pos, true, use_vh)) {
         res = {model::Status::Error, "museglimmer: " + err};
         return true;
     }
     head_rows_ = N;
+    win_rows_ = N;
+    head_exact_ = !use_vh;
     const int32_t* p = draw(r, 0, N, err, stream_, x_->tree + (size_t) kRows * kTreeSlots);
     if (!p || core::window_sync::host_sync(stream_) != cudaSuccess) {
         res = {model::Status::Error, "museglimmer: the pick failed"};
@@ -110,9 +139,12 @@ bool Session::tree_window(const model::DecodeRequest& r, model::Result& res) {
         for (int k = 1; k < L; ++k)
             if (tc.path[k] != k) {
                 cudaMemcpyAsync(dacc + (size_t) k * E, dacc + (size_t) tc.path[k] * E, (size_t) E * 4, cudaMemcpyDeviceToDevice, stream_);
+                cudaMemcpyAsync(x_->xn + (size_t) k * E, x_->xn + (size_t) tc.path[k] * E, (size_t) E * 4, cudaMemcpyDeviceToDevice, stream_);
                 cudaMemcpyAsync(logits_ + (size_t) k * V, logits_ + (size_t) tc.path[k] * V, (size_t) V * 4, cudaMemcpyDeviceToDevice,
                                 stream_);
             }
+        head_rows_ = L;
+        win_rows_ = L;
     }
     draft_commit(x_->draft.dacc, L, r.pos, stream_);
     std::copy(out, out + L, r.row_tokens);
@@ -168,6 +200,7 @@ void Session::batch_take(const model::BatchView& v, int i) {
     hist_.insert(hist_.end(), r.tokens, r.tokens + r.n_tokens);
     if (ds_ && !no_context(v)) note_commit(*ds_, r.pos, r.n_tokens);   // batch_commit wrote them
     head_rows_ = h;
+    head_exact_ = true;
     if (h == 0) return;
     cudaMemcpyAsync(logits_, sh_->blog + (size_t) (sg.row0 + sg.rows - h) * V, (size_t) h * V * 4, cudaMemcpyDeviceToDevice, v.stream);
     if (r.logits) cudaMemcpyAsync(r.logits, logits_ + (size_t) (h - 1) * V, (size_t) V * 4, cudaMemcpyDeviceToHost, v.stream);
@@ -216,6 +249,7 @@ model::Result Session::set_logit_bias(const float* bias) {
 model::Result Session::resample_row(int row, const uint32_t* allow_mask, const float* bias, int32_t& token) {
     std::string e;
     if (row < 0 || row >= head_rows_) return {model::Status::Error, "museglimmer: the row is not in the last window"};
+    if (!ensure_exact_logits(e)) return {model::Status::Error, "museglimmer: " + e};
     int32_t t = 0;
     if (!draws_.redraw(head_rows(), row, sampling_, allow_mask, bias, false, pick_, &t, e))
         return {model::Status::Error, "museglimmer: " + e};
@@ -225,6 +259,8 @@ model::Result Session::resample_row(int row, const uint32_t* allow_mask, const f
 
 model::Result Session::row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) {
     if (row0 < 0 || n < 1 || row0 + n > head_rows_) return {model::Status::Error, "museglimmer: the session keeps the last window's logits only"};
+    std::string e;
+    if (!ensure_exact_logits(e)) return {model::Status::Error, "museglimmer: " + e};
     float* d_out = lp_ + bk::row_logprobs_scratch_floats(n, g_.n_vocab);
     if (draws_.logprobs(head_rows(), row0, n, picks, top, lp_, d_out, pick_, out) != core::HeadDraws::Logprobs::ok)
         return {model::Status::Error, "museglimmer: the log probabilities failed"};
@@ -256,6 +292,8 @@ model::Result Session::set_low_memory(bool, int64_t&) {
 
 model::Result Session::copy_logits(int row, float* out) {
     if (row < 0 || row >= head_rows_) return {model::Status::Error, "museglimmer: no logits for that row"};
+    std::string e;
+    if (!ensure_exact_logits(e)) return {model::Status::Error, "museglimmer: " + e};
     if (core::device_copy(out, logits_ + (size_t) row * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost) != cudaSuccess)
         return {model::Status::Error, "museglimmer: copying the logits failed"};
     return {};

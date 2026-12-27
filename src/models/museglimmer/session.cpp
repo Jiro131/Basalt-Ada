@@ -35,6 +35,7 @@ void lay_shared(Shared& s, const Geometry& g, int64_t R, bool blog, A&& a, bool 
     // ZHA can use the split-attention scratch for PAIR1's FP32 input rows.
     s.attn_scr = f(g.hierarchical && has_stq ? std::max(attn_scratch, R * qd) : attn_scratch);
     s.hraw = head ? f(R * g.vocab_rows()) : nullptr;
+    s.h_q8 = (head && !mx8 && !g.native) ? a(bk::native_q8_1_bytes((int) E, (int) R)) : nullptr;
     s.blog = blog ? f(R * g.n_vocab) : nullptr;
     s.io = (int32_t*) a(2 * R * 4);
     s.tree = (int32_t*) a((size_t) kRows * (kTreeSlots + 1) * 4);

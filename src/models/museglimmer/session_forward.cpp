@@ -5,6 +5,7 @@
 #include "basalt/core/device_take.hpp"
 #include "basalt/kernels/dense_ops.hpp"
 #include "basalt/kernels/elementwise.hpp"
+#include "basalt/kernels/nvfp4_vhead.hpp"
 
 namespace basalt::models::museglimmer {
 
@@ -37,21 +38,22 @@ int64_t Session::stage(const int32_t* tokens, int rows, int64_t pos0, const int3
 }
 
 bool Session::forward(const int32_t* tokens, int rows, int64_t pos0, int head, std::string& err, const int32_t* positions,
-                      bool tree) {
+                      bool tree, bool use_vhead) {
     const int64_t keys = stage(tokens, rows, pos0, positions);
     if (tree)
         cudaMemcpyAsync(x_->tree, tree_h_, (size_t) kRows * (kTreeSlots + 1) * 4, cudaMemcpyHostToDevice, stream_);
-    const uint64_t key = ((uint64_t) tree << 62) | ((uint64_t) keys << 16) | ((uint64_t) head << 8) | (uint64_t) rows;
+    const uint64_t key = ((uint64_t) use_vhead << 63) | ((uint64_t) tree << 62) | ((uint64_t) keys << 16) |
+                         ((uint64_t) head << 8) | (uint64_t) rows;
     if (m_.cut().split()) return split_window(rows, head, keys, logits_, key, err) && check(err);
     auto it = graphs_.find(key);
     if (it != graphs_.end()) return it->second.launch(stream_, err) && check(err);
     if (direct_.insert(key).second) {   // a shape's first window runs direct
-        body(rows, head, keys, logits_, tree);
+        body(rows, head, keys, logits_, tree, use_vhead);
         return check(err);
     }
     core::CapturedGraph gr;
     if (!gr.begin(stream_, err)) return false;
-    body(rows, head, keys, logits_, tree);
+    body(rows, head, keys, logits_, tree, use_vhead);
     if (!gr.end(stream_, err)) return false;
     if (!gr.launch(stream_, err)) return false;
     graphs_.emplace(key, std::move(gr));
@@ -138,7 +140,7 @@ void Session::mx8_mlp(const Shared& x, const LayerWeights& w, int rows, cudaStre
 // The layers and the head over `rows` rows (tokens and positions staged): every row's final normed state into x.xn, the
 // head over the last `head` rows into `logits` ([head][V], scaled and softcapped). Every product is the release's NVFP4
 // weights against bf16 activations (A16); an 8-bit pack's are its MXFP8 weights against those rows rounded to Q8_1.
-void Session::body(int rows, int head, int64_t full_keys, float* logits, bool tree) {
+void Session::body(int rows, int head, int64_t full_keys, float* logits, bool tree, bool use_vhead) {
     Shared& x = *x_;
     const int E = g_.n_embd;
     const int32_t* tok = x.io;
@@ -147,10 +149,34 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits, bool tr
     wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
     layers(x, 0, g_.n_layers, rows, full_keys, stream_, tree);
     if (head <= 0) return;
-    wg::pack(x.xn + (size_t) (rows - head) * E, E, E, head, x.act, stream_);
+    const float* xh = x.xn + (size_t) (rows - head) * E;
+    wg::pack(xh, E, E, head, x.act, stream_);
     const Mat& hm = m_.head();
-    product(x, hm, x.hraw, hm.rows, head, x.act, stream_);
+    if (use_vhead && head <= bk::kNvfp4VheadFastMaxCols && m_.vproxy() && m_.vhead_scratch() && x.h_q8 &&
+        bk::nvfp4_vhead_supported(E, (int) hm.rows, head)) {
+        bk::native_quantize_q8_1(xh, x.h_q8, E, head, stream_);
+        bk::nvfp4_vhead(m_.vproxy(), hm.w, hm.scale, x.h_q8, static_cast<const uint16_t*>(x.act), x.hraw, E,
+                        (int) hm.rows, head, m_.vhead_scratch(), stream_, nullptr, 0, 0.0f, g_.out_mult);
+    } else {
+        product(x, hm, x.hraw, hm.rows, head, x.act, stream_);
+    }
     softcap_rows(x.hraw, hm.rows, head, g_.n_vocab, g_.out_mult, g_.softcap, logits, stream_);
+}
+
+bool Session::ensure_exact_logits(std::string& err) {
+    if (head_exact_ || head_rows_ <= 0) return true;
+    Shared& x = *x_;
+    const int E = g_.n_embd;
+    const Mat& hm = m_.head();
+    wg::pack(x.xn + (size_t) (win_rows_ - head_rows_) * E, E, E, head_rows_, x.act, stream_);
+    product(x, hm, x.hraw, hm.rows, head_rows_, x.act, stream_);
+    softcap_rows(x.hraw, hm.rows, head_rows_, g_.n_vocab, g_.out_mult, g_.softcap, logits_, stream_);
+    if (!check(err) || cudaStreamSynchronize(stream_) != cudaSuccess) {
+        if (err.empty()) err = "recomputing exact logits failed";
+        return false;
+    }
+    head_exact_ = true;
+    return true;
 }
 
 // the keys a decode row's attention finds in L2 (attn_prep's warm_keys): every window layer's, the latest of a global
