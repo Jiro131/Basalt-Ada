@@ -161,12 +161,18 @@ __global__ void __launch_bounds__(kThreads) ablate_sublayer_kernel(float* __rest
         if (j < n) yr[tid + j * kThreads] = __fmaf_rn(coeff, dv[j], yv[j]);
 }
 
+template <bool kAblate>
 __global__ void __launch_bounds__(kThreads) add_norm_kernel(float* __restrict__ x, const float* __restrict__ y,
-                                                             const float* __restrict__ w, float eps, int width) {
+                                                             const float* __restrict__ w, float eps, int width,
+                                                             const float* __restrict__ ablate_dir, float ablate_scale) {
     const int tid = threadIdx.x, n = (width - tid + kThreads - 1) / kThreads;
-    float wv[kHeld];
+    float wv[kHeld], dv[kHeld];
 #pragma unroll
-    for (int j = 0; j < kHeld; ++j) wv[j] = j < n ? w[tid + j * kThreads] : 0.f;
+    for (int j = 0; j < kHeld; ++j) {
+        const int i = tid + j * kThreads;
+        wv[j] = j < n ? w[i] : 0.f;
+        if constexpr (kAblate) dv[j] = j < n ? ablate_dir[i] : 0.f;
+    }
     bk::pdl_launch_dependents();   // the product after it stages its weights meanwhile
     bk::pdl_wait();
     const int r = blockIdx.x;
@@ -177,6 +183,16 @@ __global__ void __launch_bounds__(kThreads) add_norm_kernel(float* __restrict__ 
     for (int j = 0; j < kHeld; ++j) {
         yv[j] = j < n ? yr[tid + j * kThreads] : 0.f;
         xv[j] = j < n ? xr[tid + j * kThreads] : 0.f;
+    }
+    if constexpr (kAblate) {
+        float dot = 0.f;
+#pragma unroll
+        for (int j = 0; j < kHeld; ++j)
+            if (j < n) dot = __fmaf_rn(yv[j], dv[j], dot);
+        const float coeff = -ablate_scale * block_sum(dot);
+#pragma unroll
+        for (int j = 0; j < kHeld; ++j)
+            if (j < n) yv[j] = __fmaf_rn(coeff, dv[j], yv[j]);
     }
     float ss = 0.f;
 #pragma unroll
@@ -191,19 +207,28 @@ __global__ void __launch_bounds__(kThreads) add_norm_kernel(float* __restrict__ 
 // add_norm, then the next product's input rms(x) * w_next as bf16 rows, in norm_pack's order (window_gemm.cu: 512 threads,
 // thread t's values t, t + 512, ..., the warps' sums added in order by every thread, rsqrtf): the bits of add_norm then
 // norm_pack, one kernel.  The add's norm runs on the first kThreads threads in add_norm's order.
+template <bool kAblate>
 __global__ void __launch_bounds__(kPackThreads) add_norm_pack_kernel(float* __restrict__ x, const float* __restrict__ y,
                                                                       const float* __restrict__ w, float eps,
                                                                       const float* __restrict__ w_next, float eps_next,
-                                                                      uint16_t* __restrict__ act, int width) {
+                                                                      uint16_t* __restrict__ act, int width,
+                                                                      const float* __restrict__ ablate_dir, float ablate_scale) {
     __shared__ float part[kPackThreads / 32];
     __shared__ float total;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int n = (width - tid + kPackThreads - 1) / kPackThreads;
-    float wv[kPackHeld], nv[kPackHeld];
+    const int n1 = tid < kThreads ? (width - tid + kThreads - 1) / kThreads : 0;
+    float wv[kPackHeld], nv[kPackHeld], dv[kPackHeld], d1[kHeld];
 #pragma unroll
     for (int j = 0; j < kPackHeld; ++j) {
-        wv[j] = j < n ? w[tid + j * kPackThreads] : 0.f;
-        nv[j] = j < n ? w_next[tid + j * kPackThreads] : 0.f;
+        const int i = tid + j * kPackThreads;
+        wv[j] = j < n ? w[i] : 0.f;
+        nv[j] = j < n ? w_next[i] : 0.f;
+        if constexpr (kAblate) dv[j] = j < n ? ablate_dir[i] : 0.f;
+    }
+    if constexpr (kAblate) {
+#pragma unroll
+        for (int j = 0; j < kHeld; ++j) d1[j] = j < n1 ? ablate_dir[tid + j * kThreads] : 0.f;
     }
     bk::pdl_launch_dependents();   // the product after it stages its weights meanwhile
     bk::pdl_wait();
@@ -211,7 +236,6 @@ __global__ void __launch_bounds__(kPackThreads) add_norm_pack_kernel(float* __re
     const float* yr = y + (size_t) r * width;
     float* xr = x + (size_t) r * width;
     // add_norm's sum of squares: kThreads threads, thread t's values t, t + kThreads, ...
-    const int n1 = tid < kThreads ? (width - tid + kThreads - 1) / kThreads : 0;
     float y1[kHeld];
 #pragma unroll
     for (int j = 0; j < kHeld; ++j) y1[j] = j < n1 ? yr[tid + j * kThreads] : 0.f;
@@ -220,6 +244,30 @@ __global__ void __launch_bounds__(kPackThreads) add_norm_pack_kernel(float* __re
     for (int j = 0; j < kPackHeld; ++j) {
         yv[j] = j < n ? yr[tid + j * kPackThreads] : 0.f;
         xv[j] = j < n ? xr[tid + j * kPackThreads] : 0.f;
+    }
+    if constexpr (kAblate) {
+        float dot = 0.f;
+#pragma unroll
+        for (int j = 0; j < kHeld; ++j)
+            if (j < n1) dot = __fmaf_rn(y1[j], d1[j], dot);
+#pragma unroll
+        for (int o = 16; o; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+        if (lane == 0 && warp < kThreads / 32) part[warp] = dot;
+        __syncthreads();
+        if (tid == 0) {
+            float s = 0.f;
+            for (int i = 0; i < kThreads / 32; ++i) s += part[i];
+            total = -ablate_scale * s;
+        }
+        __syncthreads();
+        const float coeff = total;
+        __syncthreads();   // part and total are reused below
+#pragma unroll
+        for (int j = 0; j < kHeld; ++j)
+            if (j < n1) y1[j] = __fmaf_rn(coeff, d1[j], y1[j]);
+#pragma unroll
+        for (int j = 0; j < kPackHeld; ++j)
+            if (j < n) yv[j] = __fmaf_rn(coeff, dv[j], yv[j]);
     }
     float ss = 0.f;
 #pragma unroll
@@ -259,13 +307,16 @@ __global__ void __launch_bounds__(kPackThreads) add_norm_pack_kernel(float* __re
         if (j < n) o[tid + j * kPackThreads] = __bfloat16_as_ushort(__float2bfloat16_rn(xv[j] * in * nv[j]));
 }
 
+template <bool kAblate>
 __global__ void __launch_bounds__(kEndThreads) ffn_end_kernel(FfnEnd f, int width) {
     const int tid = threadIdx.x, n = (width - tid + kEndThreads - 1) / kEndThreads;
-    float pv[kEndHeld], nw[kEndHeld];
+    float pv[kEndHeld], nw[kEndHeld], dv[kEndHeld];
 #pragma unroll
     for (int j = 0; j < kEndHeld; ++j) {
-        pv[j] = j < n ? f.n_post[tid + j * kEndThreads] : 0.f;
-        nw[j] = j < n && f.next_w ? f.next_w[tid + j * kEndThreads] : 0.f;
+        const int i = tid + j * kEndThreads;
+        pv[j] = j < n ? f.n_post[i] : 0.f;
+        nw[j] = j < n && f.next_w ? f.next_w[i] : 0.f;
+        if constexpr (kAblate) dv[j] = j < n ? f.ablate_dir[i] : 0.f;
     }
     bk::pdl_launch_dependents();   // the product after it stages its weights meanwhile
     bk::pdl_wait();
@@ -277,6 +328,16 @@ __global__ void __launch_bounds__(kEndThreads) ffn_end_kernel(FfnEnd f, int widt
     for (int j = 0; j < kEndHeld; ++j) {
         mv[j] = j < n ? mlp[tid + j * kEndThreads] : 0.f;
         xv[j] = j < n ? x[tid + j * kEndThreads] : 0.f;
+    }
+    if constexpr (kAblate) {
+        float dot = 0.f;
+#pragma unroll
+        for (int j = 0; j < kEndHeld; ++j)
+            if (j < n) dot = __fmaf_rn(mv[j], dv[j], dot);
+        const float coeff = -f.ablate_scale * block_sum<kEndThreads>(dot);
+#pragma unroll
+        for (int j = 0; j < kEndHeld; ++j)
+            if (j < n) mv[j] = __fmaf_rn(coeff, dv[j], mv[j]);
     }
     float ss = 0.f;
 #pragma unroll
@@ -346,26 +407,42 @@ void ablate_sublayer(float* y, const float* dir, float scale, int rows, int widt
     check("ablate_sublayer");
 }
 
-void add_norm(float* x, const float* y, const float* w, float eps, int rows, int width, void* stream) {
+void add_norm(float* x, const float* y, const float* w, float eps, int rows, int width, void* stream,
+              const float* ablate_dir, float ablate_scale) {
     if (rows <= 0) return;
     if (width > kHeld * kThreads) throw std::invalid_argument("museglimmer add_norm: a row wider than 8192");
-    bk::launch_pdl(add_norm_kernel, dim3((unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, x, y, w, eps, width);
+    if (ablate_dir && ablate_scale != 0.0f) {
+        bk::launch_pdl(add_norm_kernel<true>, dim3((unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, x, y, w, eps,
+                       width, ablate_dir, ablate_scale);
+    } else {
+        bk::launch_pdl(add_norm_kernel<false>, dim3((unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, x, y, w, eps,
+                       width, nullptr, 0.0f);
+    }
     check("add_norm");
 }
 
 void add_norm_pack(float* x, const float* y, const float* w, float eps, const float* w_next, float eps_next, void* act, int rows,
-                   int width, void* stream) {
+                   int width, void* stream, const float* ablate_dir, float ablate_scale) {
     if (rows <= 0) return;
     if (width > kPackHeld * kPackThreads) throw std::invalid_argument("museglimmer add_norm_pack: a row wider than 8192");
-    bk::launch_pdl(add_norm_pack_kernel, dim3((unsigned) rows), dim3(kPackThreads), 0, (cudaStream_t) stream, x, y, w, eps, w_next,
-                   eps_next, static_cast<uint16_t*>(act), width);
+    if (ablate_dir && ablate_scale != 0.0f) {
+        bk::launch_pdl(add_norm_pack_kernel<true>, dim3((unsigned) rows), dim3(kPackThreads), 0, (cudaStream_t) stream, x, y, w,
+                       eps, w_next, eps_next, static_cast<uint16_t*>(act), width, ablate_dir, ablate_scale);
+    } else {
+        bk::launch_pdl(add_norm_pack_kernel<false>, dim3((unsigned) rows), dim3(kPackThreads), 0, (cudaStream_t) stream, x, y, w,
+                       eps, w_next, eps_next, static_cast<uint16_t*>(act), width, nullptr, 0.0f);
+    }
     check("add_norm_pack");
 }
 
 void ffn_end(const FfnEnd& f, int rows, int width, void* stream) {
     if (rows <= 0) return;
     if (width > kEndHeld * kEndThreads) throw std::invalid_argument("museglimmer ffn_end: a row wider than 8192");
-    bk::launch_pdl(ffn_end_kernel, dim3((unsigned) rows), dim3(kEndThreads), 0, (cudaStream_t) stream, f, width);
+    if (f.ablate_dir && f.ablate_scale != 0.0f) {
+        bk::launch_pdl(ffn_end_kernel<true>, dim3((unsigned) rows), dim3(kEndThreads), 0, (cudaStream_t) stream, f, width);
+    } else {
+        bk::launch_pdl(ffn_end_kernel<false>, dim3((unsigned) rows), dim3(kEndThreads), 0, (cudaStream_t) stream, f, width);
+    }
     check("ffn_end");
 }
 

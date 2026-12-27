@@ -210,12 +210,13 @@ void embed_rows_mx8(const uint8_t* table, const int32_t* tokens, int rows, int w
 /// y[r] <- y[r] - (scale * (y[r] . dir)) * dir, in a fixed reduction order per row.
 /// No-op when rows <= 0, dir is null, or scale == 0.
 void ablate_sublayer(float* y, const float* dir, float scale, int rows, int width, void* stream);
-/// x[r] += rms(y[r]) * w (the post-sublayer norm and the residual).
-void add_norm(float* x, const float* y, const float* w, float eps, int rows, int width, void* stream);
+/// x[r] += rms(y[r]) * w (the post-sublayer norm and the residual), with optional fused directional ablation on y.
+void add_norm(float* x, const float* y, const float* w, float eps, int rows, int width, void* stream,
+              const float* ablate_dir = nullptr, float ablate_scale = 0.0f);
 /// add_norm, then rms(x[r]) * w_next (eps_next) as bf16 rows of window_gemm.hpp into `act`: the bits of add_norm followed
-/// by wgemm::norm_pack, in one kernel.
+/// by wgemm::norm_pack, in one kernel, with optional fused directional ablation on y.
 void add_norm_pack(float* x, const float* y, const float* w, float eps, const float* w_next, float eps_next, void* act, int rows,
-                   int width, void* stream);
+                   int width, void* stream, const float* ablate_dir = nullptr, float ablate_scale = 0.0f);
 /// The feed-forward's end: x = x + rms(mlp) * n_post (eps_post); with `next_w`, then the next step's input
 /// rms(x) * next_w (eps): as bf16 rows of window_gemm.hpp into `act`, or as fp32 rows into `xn`.
 struct FfnEnd {
@@ -226,6 +227,8 @@ struct FfnEnd {
     const float* next_w = nullptr;
     void* act = nullptr;
     float* xn = nullptr;
+    const float* ablate_dir = nullptr;
+    float ablate_scale = 0.0f;
 };
 void ffn_end(const FfnEnd& f, int rows, int width, void* stream);
 /// out[r][i] = cap * tanh(in[r][i] * mult / cap) for i < n: the head's rows (`ld_in` apart, its padding rows left out)

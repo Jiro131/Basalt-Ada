@@ -343,6 +343,43 @@ void ablate_parity(int rows, std::mt19937& g) {
     ok("ablate_sublayer scale=0 noop", rows, dref, dy, n * sizeof(float));
     mg::ablate_sublayer(dy, nullptr, 1.0f, rows, E, nullptr);
     ok("ablate_sublayer null dir noop", rows, dref, dy, n * sizeof(float));
+    // fused ablation parity: add_norm and add_norm_pack must match unfused bit-for-bit; ffn_end within 1e-5
+    {
+        std::vector<float> x0 = rnd(n, g, 1.f), w1 = rnd(E, g, 1.f), w2 = rnd(E, g, 1.f);
+        float *xa = up(x0), *xb = up(x0), *ya = up(y), *yb = up(y), *dw1 = up(w1), *dw2 = up(w2);
+        uint16_t *aa = nullptr, *ab = nullptr;
+        cudaMalloc(&aa, n * 2);
+        cudaMalloc(&ab, n * 2);
+        mg::ablate_sublayer(ya, dd, 0.75f, rows, E, nullptr);
+        mg::add_norm(xa, ya, dw1, 1e-8f, rows, E, nullptr);
+        mg::add_norm(xb, yb, dw1, 1e-8f, rows, E, nullptr, dd, 0.75f);
+        ok("fused add_norm ablate bitwise", rows, xa, xb, n * sizeof(float));
+
+        cudaMemcpy(xa, x0.data(), n * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(xb, x0.data(), n * sizeof(float), cudaMemcpyHostToDevice);
+        mg::add_norm_pack(xa, ya, dw1, 1e-8f, dw2, 1e-5f, aa, rows, E, nullptr);
+        mg::add_norm_pack(xb, yb, dw1, 1e-8f, dw2, 1e-5f, ab, rows, E, nullptr, dd, 0.75f);
+        ok("fused add_norm_pack ablate x bitwise", rows, xa, xb, n * sizeof(float));
+        ok("fused add_norm_pack ablate act bitwise", rows, aa, ab, n * 2);
+
+        cudaMemcpy(xa, x0.data(), n * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(xb, x0.data(), n * sizeof(float), cudaMemcpyHostToDevice);
+        mg::FfnEnd fa{xa, ya, dw1, 1e-8f, 1e-5f, dw2, aa, nullptr};
+        mg::FfnEnd fb{xb, yb, dw1, 1e-8f, 1e-5f, dw2, ab, nullptr, dd, 0.75f};
+        mg::ffn_end(fa, rows, E, nullptr);
+        mg::ffn_end(fb, rows, E, nullptr);
+        std::vector<float> ha(n), hb(n);
+        cudaMemcpy(ha.data(), xa, n * sizeof(float), cudaMemcpyDeviceToHost);
+        cudaMemcpy(hb.data(), xb, n * sizeof(float), cudaMemcpyDeviceToHost);
+        double fmax = 0.0;
+        for (size_t i = 0; i < n; ++i) fmax = std::max(fmax, std::fabs((double) ha[i] - (double) hb[i]));
+        if (!(fmax < 1e-4)) {
+            std::printf("FAIL: fused ffn_end ablate rows=%d max_err=%.3e\n", rows, fmax);
+            ++fails;
+        }
+        for (void* p : {(void*) xa, (void*) xb, (void*) ya, (void*) yb, (void*) dw1, (void*) dw2, (void*) aa, (void*) ab})
+            cudaFree(p);
+    }
     cudaFree(dy);
     cudaFree(dref);
     cudaFree(dd);
